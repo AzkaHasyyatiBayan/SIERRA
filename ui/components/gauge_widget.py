@@ -1,9 +1,3 @@
-"""
-Animated Circular Risk Gauge Widget for SIERRA.
-Classy, modern circular telemetry meter with smooth gradient sweep,
-precision typography, and dynamic glow (Zero emojis).
-"""
-
 from PyQt5.QtWidgets import QWidget
 from PyQt5.QtGui import QPainter, QPen, QColor, QBrush, QFont, QRadialGradient
 from PyQt5.QtCore import Qt, QRectF, QTimer, QPointF
@@ -18,20 +12,31 @@ class CircularRiskGauge(QWidget):
         self.current_score = 0.0
         self.category = "Aman"
 
-        # Smooth 60fps animation
+        # On-demand animation timer (stops when score reaches target to save CPU)
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._animate_step)
-        self.anim_timer.start(16)
 
     def set_risk(self, score: float, category: str):
-        self.target_score = max(0.0, min(100.0, score))
+        new_target = max(0.0, min(100.0, score))
+        cat_changed = (category != self.category)
+        self.target_score = new_target
         self.category = category
+        if abs(self.target_score - self.current_score) > 0.08:
+            if not self.anim_timer.isActive():
+                self.anim_timer.start(16)
+        elif cat_changed:
+            self.update()
 
     def _animate_step(self):
         diff = self.target_score - self.current_score
         if abs(diff) > 0.08:
             self.current_score += diff * 0.14
             self.update()
+        else:
+            if self.current_score != self.target_score:
+                self.current_score = self.target_score
+                self.update()
+            self.anim_timer.stop()
 
     def _get_color(self) -> QColor:
         if self.current_score < 30.0:

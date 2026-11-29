@@ -15,6 +15,40 @@ def get_risk_bgr_color(category: str) -> Tuple[int, int, int]:
 
 
 class ARRenderer:
+    _bg_cache: Dict[Tuple[int, int], np.ndarray] = {}
+
+    @classmethod
+    def _get_synthetic_bg(cls, w: int, h: int) -> np.ndarray:
+        """Returns cached static ambient workstation background to avoid per-frame pixel loops."""
+        key = (w, h)
+        cached = cls._bg_cache.get(key)
+        if cached is not None:
+            return cached.copy()
+
+        bg = np.zeros((h, w, 3), dtype=np.uint8)
+        ratios = (np.arange(h, dtype=np.float32) / float(max(1, h)))[:, None]
+        bg[:, :, 0] = np.clip(14 + ratios * 8, 0, 255).astype(np.uint8)
+        bg[:, :, 1] = np.clip(20 + ratios * 10, 0, 255).astype(np.uint8)
+        bg[:, :, 2] = np.clip(30 + ratios * 12, 0, 255).astype(np.uint8)
+
+        # Ambient monitor glow on desk
+        cv2.ellipse(bg, (w // 2, h - 30), (w // 3, 40), 0, 0, 360, (30, 45, 60), -1)
+
+        # Gaming chair silhouette
+        chair_color = (25, 32, 45)
+        chair_back_top = 70
+        chair_pts = np.array([
+            [w // 2 - 75, chair_back_top],
+            [w // 2 + 75, chair_back_top],
+            [w // 2 + 85, h - 40],
+            [w // 2 - 85, h - 40]
+        ], np.int32)
+        cv2.fillPoly(bg, [chair_pts], chair_color)
+        cv2.polylines(bg, [chair_pts], True, (40, 55, 75), 2)
+
+        cls._bg_cache[key] = bg
+        return bg.copy()
+
     @staticmethod
     def draw_ar_hud(
         frame: np.ndarray,
@@ -141,49 +175,44 @@ class ARRenderer:
         phase_label: str = ""
     ) -> Tuple[np.ndarray, Dict[str, Tuple[float, float]]]:
         """
-        Generates a synthetic camera image depicting a seated gamer in a dark ambient room.
-        The skeleton dynamically adapts to neck_angle and shoulder_angle.
-        If mouse_norm_pos is provided, the head+neck track the mouse (manual mode).
+        Synthetic frame dengan support SIGNED shoulder + mouse tracking.
+          shoulder_angle > 0  → bahu kiri lebih rendah (miring kiri di layar)
+          shoulder_angle < 0  → bahu kanan lebih rendah (miring kanan di layar)
+          mouse_norm_pos      → kepala bergerak mengikuti kursor (manual mode)
         """
-        # Create dark ambient workstation background
-        frame = np.zeros((h, w, 3), dtype=np.uint8)
-        # Background subtle gradient
-        for y in range(h):
-            ratio = y / float(h)
-            frame[y, :] = (int(14 + ratio * 8), int(20 + ratio * 10), int(30 + ratio * 12))
-
-        # Ambient monitor glow on desk
-        cv2.ellipse(frame, (w // 2, h - 30), (w // 3, 40), 0, 0, 360, (30, 45, 60), -1)
-
-        # Gaming chair silhouette
-        chair_color = (25, 32, 45)
-        chair_back_top = 70
-        chair_pts = np.array([
-            [w // 2 - 75, chair_back_top],
-            [w // 2 + 75, chair_back_top],
-            [w // 2 + 85, h - 40],
-            [w // 2 - 85, h - 40]
-        ], np.int32)
-        cv2.fillPoly(frame, [chair_pts], chair_color)
-        cv2.polylines(frame, [chair_pts], True, (40, 55, 75), 2)
+        # Use cached dark ambient workstation background (avoids per-frame gradient loop)
+        frame = ARRenderer._get_synthetic_bg(w, h)
 
         # Calculate gamer body kinematics
         sh_center_x = w / 2.0
         sh_y = float(h * 0.58)
         sh_span = float(w * 0.22)
 
-        # Shoulder tilt
-        sh_tilt_px = (shoulder_angle / 25.0) * 22.0
+        # Signed shoulder tilt — arah mengikuti tanda
+        sh_tilt_px = (shoulder_angle / 25.0) * 45.0
         l_sh = (sh_center_x - sh_span, sh_y + sh_tilt_px)
         r_sh = (sh_center_x + sh_span, sh_y - sh_tilt_px)
         mid_sh = (sh_center_x, sh_y)
 
         # Head flexion calculation
         neck_len = float(h * 0.26)
-        slouch_drop = (neck_angle / 50.0) * 40.0
-        lateral_offset = (shoulder_angle / 25.0) * 18.0 + math.sin(phase * 0.5) * 1.5
+        slouch_drop = (neck_angle / 45.0) * 55.0
+
+        # Base lateral dari shoulder + animasi phase
+        idle_sway = math.sin(phase * 1.6) * 2.5
+        lateral_offset = (shoulder_angle / 25.0) * 35.0 + idle_sway
+        head_y_extra = 0.0
+
+        # ← BARU: mouse tracking (manual mode)
+        if mouse_norm_pos is not None:
+            mx, my = mouse_norm_pos
+            # mx: 0=kiri layar, 1=kanan layar → kepala ikut bergeser
+            lateral_offset += (mx - 0.5) * 2.0 * (w * 0.12)
+            # my: 0=atas layar, 1=bawah layar → kepala naik/turun
+            head_y_extra += (my - 0.5) * 2.0 * (h * 0.06)
+
         head_x = sh_center_x + lateral_offset
-        head_y = (sh_y - neck_len) + slouch_drop
+        head_y = (sh_y - neck_len) + slouch_drop + head_y_extra
 
         # Draw Person Silhouette (Torso & Shoulders)
         body_color = (38, 48, 65)
@@ -196,14 +225,16 @@ class ARRenderer:
         cv2.fillPoly(frame, [torso_pts], body_color)
 
         # Neck column
-        cv2.line(frame, (int(mid_sh[0]), int(mid_sh[1])), (int(head_x), int(head_y)), (45, 55, 75), 24)
+        cv2.line(frame, (int(mid_sh[0]), int(mid_sh[1])),
+                 (int(head_x), int(head_y)), (45, 55, 75), 24)
 
         # Head dome
         head_radius = 28
         cv2.circle(frame, (int(head_x), int(head_y)), head_radius, (48, 60, 80), -1)
 
         # Headset headband & earcups
-        cv2.ellipse(frame, (int(head_x), int(head_y) - 6), (head_radius + 4, head_radius + 2), 0, 180, 360, (20, 184, 166), 4)
+        cv2.ellipse(frame, (int(head_x), int(head_y) - 6),
+                    (head_radius + 4, head_radius + 2), 0, 180, 360, (20, 184, 166), 4)
         cv2.circle(frame, (int(head_x) - head_radius - 2, int(head_y)), 9, (20, 184, 166), -1)
         cv2.circle(frame, (int(head_x) + head_radius + 2, int(head_y)), 9, (20, 184, 166), -1)
 

@@ -12,7 +12,7 @@ class DatabaseManager:
 
     @contextmanager
     def _connection(self):
-        conn = sqlite3.connect(self.db_path)
+        conn = sqlite3.connect(self.db_path, timeout=5.0)
         conn.row_factory = sqlite3.Row
         try:
             yield conn
@@ -20,9 +20,11 @@ class DatabaseManager:
             conn.close()
 
     def _init_database(self):
-        """Creates tables if they do not exist."""
+        """Creates tables if they do not exist and configures safe WAL mode."""
         with self._connection() as conn:
             cursor = conn.cursor()
+            cursor.execute("PRAGMA journal_mode=WAL")
+            cursor.execute("PRAGMA synchronous=NORMAL")
 
             # Sessions table for local session analytics
             cursor.execute("""
@@ -74,7 +76,7 @@ class DatabaseManager:
             if not cursor.fetchone():
                 cursor.execute("""
                     INSERT INTO calibration (id, neck_baseline_deg, shoulder_baseline_deg, calibrated_at)
-                    VALUES (1, 10.0, 0.0, ?)
+                    VALUES (1, 0.0, 0.0, ?)
                 """, (datetime.now().isoformat(),))
 
             conn.commit()
@@ -88,7 +90,7 @@ class DatabaseManager:
             row = cursor.fetchone()
             if row:
                 return float(row["neck_baseline_deg"]), float(row["shoulder_baseline_deg"])
-            return 10.0, 0.0
+            return 0.0, 0.0
 
     def save_calibration(self, neck_deg: float, shoulder_deg: float):
         """Saves new personalized baseline calibration."""
@@ -198,3 +200,12 @@ class DatabaseManager:
             cursor = conn.cursor()
             cursor.execute("DELETE FROM sessions WHERE id = ?", (session_id,))
             conn.commit()
+
+    def delete_all_sessions(self) -> int:
+        """Deletes all recorded sessions from local history and returns deleted count."""
+        with self._connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("DELETE FROM sessions")
+            deleted = cursor.rowcount
+            conn.commit()
+            return deleted

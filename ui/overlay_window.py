@@ -2,7 +2,7 @@ import sys
 import ctypes
 from PyQt5.QtWidgets import QWidget, QApplication
 from PyQt5.QtCore import Qt, QTimer, QRectF, QPointF
-from PyQt5.QtGui import QPainter, QColor, QRadialGradient, QLinearGradient, QBrush, QPen, QFont
+from PyQt5.QtGui import QPainter, QColor, QLinearGradient, QBrush, QPen, QFont, QPolygonF
 
 
 class DesktopOverlay(QWidget):
@@ -38,13 +38,12 @@ class DesktopOverlay(QWidget):
         # Setup Windows Click-Through
         self._enable_click_through()
 
-        # Animation timer (Smooth fade in / fade out at 60 FPS)
+        # Animation timer (runs on-demand only during fade transitions to avoid idle CPU)
         self.anim_timer = QTimer(self)
         self.anim_timer.timeout.connect(self._step_fade)
-        self.anim_timer.start(16)
 
     def _enable_click_through(self):
-        """Enforces true click-through on Windows so game input is never intercepted."""
+        """Enforces true click-through & no-activate on Windows so game input is never intercepted."""
         if sys.platform.startswith("win"):
             try:
                 hwnd = int(self.winId())
@@ -52,46 +51,74 @@ class DesktopOverlay(QWidget):
                 GWL_EXSTYLE = -20
                 WS_EX_TRANSPARENT = 0x00000020
                 WS_EX_LAYERED = 0x00080000
+                WS_EX_NOACTIVATE = 0x08000000
 
                 style = user32.GetWindowLongW(hwnd, GWL_EXSTYLE)
-                user32.SetWindowLongW(hwnd, GWL_EXSTYLE, style | WS_EX_TRANSPARENT | WS_EX_LAYERED)
+                user32.SetWindowLongW(
+                    hwnd, GWL_EXSTYLE,
+                    style | WS_EX_TRANSPARENT | WS_EX_LAYERED | WS_EX_NOACTIVATE
+                )
             except Exception as e:
                 print(f"[Overlay] Click-through warning: {e}")
 
     def update_risk(self, risk_score: float, risk_category: str):
+        cat_changed = (risk_category != self.risk_category)
         self.risk_score = risk_score
         self.risk_category = risk_category
 
         # Determine target opacity based on risk
-        if risk_category == "Aman" or risk_score < 30.0:
+        if risk_category in ("Aman", "Tidak Terdeteksi") or risk_score < 30.0:
             self.target_opacity = 0.0
         elif risk_category == "Waspada":
-            # Subtle dimming (40% of max opacity)
-            self.target_opacity = self.max_opacity * 0.40
+            # Visible peripheral edge dimming (50% of max opacity)
+            self.target_opacity = self.max_opacity * 0.50
         else:  # Bahaya
             # Full dimming
             self.target_opacity = self.max_opacity
+
+        if abs(self.target_opacity - self.current_opacity) > 0.001:
+            if not self.anim_timer.isActive():
+                self.anim_timer.start(16)
+        elif cat_changed:
+            self.update()
+
+    def _get_scheme_palette(self):
+        """Returns (vignette_qcolor, waspada_border_qcolor, bahaya_border_qcolor)."""
+        hex_code = (self.dimming_color_hex or "#070c14").lower()
+        if hex_code == "#18181b":
+            # Stealth Charcoal: deep dark shadow + slate/silver monochrome accents (no green)
+            return QColor(5, 5, 7), QColor(148, 163, 184), QColor(226, 232, 240)
+        elif hex_code == "#450a0a":
+            # Crimson Vignette: deep dark crimson tint + amber/crimson edge glow
+            return QColor(95, 8, 16), QColor(245, 158, 11), QColor(239, 68, 68)
+        elif hex_code in ("#070c14", "#0f172a", "#111827"):
+            # Dark Obsidian: deep midnight obsidian tint + blue/royal-blue accents (no green)
+            return QColor(3, 8, 22), QColor(96, 165, 250), QColor(59, 130, 246)
+        base = QColor(hex_code)
+        return base, QColor(245, 158, 11), base
 
     def configure_intervention(self, max_opacity: float, color_hex: str):
         """Customizable intervention settings from dashboard."""
         self.max_opacity = max(0.1, min(0.95, max_opacity))
         self.dimming_color_hex = color_hex
+        self.update_risk(self.risk_score, self.risk_category)
         self.update()
 
     def _step_fade(self):
-        """Smoothly interpolates opacity."""
+        """Smoothly interpolates opacity and stops timer when settled."""
         diff = self.target_opacity - self.current_opacity
         if abs(diff) > 0.005:
-            # Smooth ease-in-out factor
             self.current_opacity += diff * 0.08
             self.update()
-        elif self.current_opacity != self.target_opacity:
-            self.current_opacity = self.target_opacity
-            self.update()
+        else:
+            if self.current_opacity != self.target_opacity:
+                self.current_opacity = self.target_opacity
+                self.update()
+            self.anim_timer.stop()
 
     def paintEvent(self, event):
-        # If completely transparent, no need to paint
-        if self.current_opacity <= 0.001 and not self.show_hud_pill:
+        show_pill = self.show_hud_pill and self.risk_category in ("Waspada", "Bahaya")
+        if self.current_opacity <= 0.001 and not show_pill:
             return
 
         painter = QPainter(self)
@@ -99,32 +126,77 @@ class DesktopOverlay(QWidget):
 
         w = float(self.width())
         h = float(self.height())
-        center = QPointF(w / 2.0, h / 2.0)
-        radius = max(w, h) * 0.72
 
-        # 1. Adaptive Radial Edge Dimming (Vignette)
+        # 1. Slim 4-Edge Rectangular Frame Dimming (seamless mitered linear gradients, no center oval)
+        base_color, waspada_border, bahaya_border = self._get_scheme_palette()
         if self.current_opacity > 0.001:
-            base_color = QColor(self.dimming_color_hex)
-            alpha_int = int(self.current_opacity * 255)
+            alpha_int = int(min(200, self.current_opacity * 195))
+            edge_x = max(32.0, w * 0.10)
+            edge_y = max(32.0, h * 0.115)
 
-            gradient = QRadialGradient(center, radius)
-            # Center of the screen remains completely crystal-clear transparent (0 alpha)
-            gradient.setColorAt(0.0, QColor(base_color.red(), base_color.green(), base_color.blue(), 0))
-            gradient.setColorAt(0.50, QColor(base_color.red(), base_color.green(), base_color.blue(), 0))
-            gradient.setColorAt(0.75, QColor(base_color.red(), base_color.green(), base_color.blue(), int(alpha_int * 0.4)))
-            gradient.setColorAt(1.0, QColor(base_color.red(), base_color.green(), base_color.blue(), alpha_int))
+            def make_edge_grad(x1, y1, x2, y2):
+                g = QLinearGradient(x1, y1, x2, y2)
+                g.setColorAt(0.0, QColor(base_color.red(), base_color.green(), base_color.blue(), alpha_int))
+                g.setColorAt(0.45, QColor(base_color.red(), base_color.green(), base_color.blue(), int(alpha_int * 0.62)))
+                g.setColorAt(0.78, QColor(base_color.red(), base_color.green(), base_color.blue(), int(alpha_int * 0.25)))
+                g.setColorAt(1.0, QColor(base_color.red(), base_color.green(), base_color.blue(), 0))
+                return g
 
-            painter.setBrush(QBrush(gradient))
             painter.setPen(Qt.NoPen)
-            painter.drawRect(self.rect())
 
-            # Additional subtle warning border glow when in Bahaya
-            if self.risk_category == "Bahaya" and self.current_opacity > 0.2:
-                edge_glow_alpha = int(self.current_opacity * 140)
-                pen = QPen(QColor(239, 68, 68, edge_glow_alpha), 8)
-                painter.setPen(pen)
+            # Top edge band
+            painter.setBrush(QBrush(make_edge_grad(0.0, 0.0, 0.0, edge_y)))
+            painter.drawPolygon(QPolygonF([
+                QPointF(0.0, 0.0), QPointF(w, 0.0),
+                QPointF(w - edge_x, edge_y), QPointF(edge_x, edge_y)
+            ]))
+
+            # Bottom edge band
+            painter.setBrush(QBrush(make_edge_grad(0.0, h, 0.0, h - edge_y)))
+            painter.drawPolygon(QPolygonF([
+                QPointF(0.0, h), QPointF(w, h),
+                QPointF(w - edge_x, h - edge_y), QPointF(edge_x, h - edge_y)
+            ]))
+
+            # Left edge band
+            painter.setBrush(QBrush(make_edge_grad(0.0, 0.0, edge_x, 0.0)))
+            painter.drawPolygon(QPolygonF([
+                QPointF(0.0, 0.0), QPointF(0.0, h),
+                QPointF(edge_x, h - edge_y), QPointF(edge_x, edge_y)
+            ]))
+
+            # Right edge band
+            painter.setBrush(QBrush(make_edge_grad(w, 0.0, w - edge_x, 0.0)))
+            painter.drawPolygon(QPolygonF([
+                QPointF(w, 0.0), QPointF(w, h),
+                QPointF(w - edge_x, h - edge_y), QPointF(w - edge_x, edge_y)
+            ]))
+
+            # Subtle inset rim
+            is_crimson = self.dimming_color_hex.lower() == "#450a0a"
+            if self.risk_category == "Bahaya" and bahaya_border is not None and self.current_opacity > 0.10:
                 painter.setBrush(Qt.NoBrush)
-                painter.drawRect(self.rect())
+                if is_crimson:
+                    outer_alpha = int(min(90, self.current_opacity * 85))
+                    inner_alpha = int(min(150, self.current_opacity * 140))
+                    painter.setPen(QPen(QColor(bahaya_border.red(), bahaya_border.green(), bahaya_border.blue(), outer_alpha), 6))
+                    painter.drawRect(self.rect().adjusted(3, 3, -3, -3))
+                    painter.setPen(QPen(QColor(bahaya_border.red(), bahaya_border.green(), bahaya_border.blue(), inner_alpha), 2))
+                    painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+                else:
+                    rim_alpha = int(min(140, self.current_opacity * 155))
+                    painter.setPen(QPen(QColor(bahaya_border.red(), bahaya_border.green(), bahaya_border.blue(), rim_alpha), 2.5))
+                    painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+            elif self.risk_category == "Waspada" and waspada_border is not None and self.current_opacity > 0.06:
+                painter.setBrush(Qt.NoBrush)
+                if is_crimson:
+                    rim_alpha = int(min(110, self.current_opacity * 125))
+                    painter.setPen(QPen(QColor(waspada_border.red(), waspada_border.green(), waspada_border.blue(), rim_alpha), 2))
+                    painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
+                else:
+                    rim_alpha = int(min(95, self.current_opacity * 115))
+                    painter.setPen(QPen(QColor(waspada_border.red(), waspada_border.green(), waspada_border.blue(), rim_alpha), 2))
+                    painter.drawRect(self.rect().adjusted(1, 1, -1, -1))
 
         # 2. Subtle Discreet Status Pill (Top-Right Screen Corner)
         if self.show_hud_pill and self.risk_category in ["Waspada", "Bahaya"]:
@@ -135,7 +207,10 @@ class DesktopOverlay(QWidget):
 
             # Glass background
             painter.setBrush(QBrush(QColor(15, 23, 42, int(min(220, self.current_opacity * 280 + 80)))))
-            pill_color = QColor(245, 158, 11) if self.risk_category == "Waspada" else QColor(239, 68, 68)
+            if self.risk_category == "Waspada":
+                pill_color = waspada_border if waspada_border is not None else QColor(245, 158, 11)
+            else:
+                pill_color = bahaya_border if bahaya_border is not None else QColor(239, 68, 68)
             painter.setPen(QPen(pill_color, 1.5))
             painter.drawRoundedRect(QRectF(pill_x, pill_y, pill_w, pill_h), 16, 16)
 
